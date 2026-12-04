@@ -1,0 +1,859 @@
+// ============================================================
+//  桌面图标一键显隐  (DeskIconToggle)
+//  - 常驻托盘，无主窗口，零外部依赖（.NET Framework 4.x 内置）
+//  - 默认：启动即把桌面图标全部隐藏
+//  - 只有你配置的鼠标键（左/中/右 + 可选修饰键）点击桌面，才显示图标
+//  - 点桌面空白再切回隐藏；显示后 N 秒自动回落隐藏
+//  - explorer 重启 / 被手动恢复，自动重新隐藏
+// ============================================================
+using System;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+namespace DeskIconToggle
+{
+    // ==================== 配置 ====================
+    internal sealed class Config
+    {
+        public string TriggerButton = "middle";   // left / middle / right
+        public bool ModCtrl;
+        public bool ModAlt;
+        public bool ModShift;
+        public bool DesktopOnly = true;           // 只在桌面上的点击才响应
+        public bool BlankOnly = true;             // 图标已显示时，点在图标上不触发（正常用图标）
+        public int AutoHideSec = 8;               // 显示后自动隐藏秒数，0 = 不自动
+        public bool StartHidden = true;           // 启动即隐藏
+        public bool KeepHidden = true;            // 被恢复后自动重新隐藏
+
+        public static string ConfigPath
+        {
+            get { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "config.ini"); }
+        }
+
+        public void Load()
+        {
+            try
+            {
+                if (!File.Exists(ConfigPath)) { Save(); return; }
+                foreach (string raw in File.ReadAllLines(ConfigPath, Encoding.UTF8))
+                {
+                    string line = raw.Trim();
+                    if (line.Length == 0 || line[0] == '#' || line[0] == ';') continue;
+                    int i = line.IndexOf('=');
+                    if (i <= 0) continue;
+                    string k = line.Substring(0, i).Trim().ToLowerInvariant();
+                    string v = line.Substring(i + 1).Trim();
+                    switch (k)
+                    {
+                        case "triggerbutton":
+                            v = v.ToLowerInvariant();
+                            if (v == "left" || v == "middle" || v == "right") TriggerButton = v;
+                            break;
+                        case "modctrl": ModCtrl = v == "1"; break;
+                        case "modalt": ModAlt = v == "1"; break;
+                        case "modshift": ModShift = v == "1"; break;
+                        case "desktoponly": DesktopOnly = v == "1"; break;
+                        case "blankonly": BlankOnly = v == "1"; break;
+                        case "autohidesec": { int n; if (int.TryParse(v, out n) && n >= 0 && n <= 3600) AutoHideSec = n; } break;
+                        case "starthidden": StartHidden = v == "1"; break;
+                        case "keephidden": KeepHidden = v == "1"; break;
+                    }
+                }
+            }
+            catch { /* 配置坏了就走默认值，绝不因此崩溃 */ }
+        }
+
+        public void Save()
+        {
+            try
+            {
+                StringBuilder sb = new StringBuilder();
+                sb.AppendLine("# 桌面图标一键显隐 配置文件");
+                sb.AppendLine("# TriggerButton: left / middle / right");
+                sb.AppendLine("TriggerButton=" + TriggerButton);
+                sb.AppendLine("ModCtrl=" + (ModCtrl ? "1" : "0"));
+                sb.AppendLine("ModAlt=" + (ModAlt ? "1" : "0"));
+                sb.AppendLine("ModShift=" + (ModShift ? "1" : "0"));
+                sb.AppendLine("DesktopOnly=" + (DesktopOnly ? "1" : "0"));
+                sb.AppendLine("BlankOnly=" + (BlankOnly ? "1" : "0"));
+                sb.AppendLine("AutoHideSec=" + AutoHideSec);
+                sb.AppendLine("StartHidden=" + (StartHidden ? "1" : "0"));
+                sb.AppendLine("KeepHidden=" + (KeepHidden ? "1" : "0"));
+                File.WriteAllText(ConfigPath, sb.ToString(), Encoding.UTF8);
+            }
+            catch { }
+        }
+
+        public string ButtonDisplay
+        {
+            get
+            {
+                string b = TriggerButton == "left" ? "左键" : (TriggerButton == "right" ? "右键" : "中键");
+                string m = CSharp_Mods();
+                return (m.Length > 0 ? m + "+" : "") + b;
+            }
+        }
+
+        public string CSharp_Mods()
+        {
+            string m = "";
+            if (ModCtrl) m += "Ctrl+";
+            if (ModAlt) m += "Alt+";
+            if (ModShift) m += "Shift+";
+            return m.Length > 0 ? m.Substring(0, m.Length - 1) : "";
+        }
+    }
+
+    // ==================== Win32 ====================
+    internal static class W
+    {
+        public const int WH_MOUSE_LL = 14;
+        public const int WM_LBUTTONDOWN = 0x0201;
+        public const int WM_RBUTTONDOWN = 0x0204;
+        public const int WM_MBUTTONDOWN = 0x0207;
+        public const int SW_HIDE = 0;
+        public const int SW_SHOW = 5;
+
+        public const int LVM_FIRST = 0x1000;
+        public const int LVM_HITTEST = LVM_FIRST + 18;
+        public const uint LVHT_ONITEMICON = 0x0002;
+        public const uint LVHT_ONITEMLABEL = 0x0004;
+        public const uint LVHT_ONITEMSTATEICON = 0x0008;
+        public const uint LVHT_ONITEM = LVHT_ONITEMICON | LVHT_ONITEMLABEL | LVHT_ONITEMSTATEICON;
+
+        public const uint PROCESS_VM_OPERATION = 0x0008;
+        public const uint PROCESS_VM_READ = 0x0010;
+        public const uint PROCESS_VM_WRITE = 0x0020;
+        public const uint PROCESS_QUERY_INFORMATION = 0x0400;
+        public const uint MEM_COMMIT = 0x1000;
+        public const uint MEM_RESERVE = 0x2000;
+        public const uint MEM_RELEASE = 0x8000;
+        public const uint PAGE_READWRITE = 0x04;
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct POINT { public int x; public int y; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MSLLHOOKSTRUCT
+        {
+            public POINT pt;
+            public int mouseData;
+            public int flags;
+            public int time;
+            public IntPtr dwExtraInfo;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct LVHITTESTINFO
+        {
+            public POINT pt;
+            public uint flags;
+            public int iItem;
+            public int iSubItem;
+            public int iGroup;
+        }
+
+        public delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
+        public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern IntPtr SetWindowsHookEx(int idHook, LowLevelMouseProc lpfn, IntPtr hMod, uint dwThreadId);
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool UnhookWindowsHookEx(IntPtr hhk);
+        [DllImport("user32.dll")]
+        public static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+        [DllImport("kernel32.dll", CharSet = CharSet.Auto)]
+        public static extern IntPtr GetModuleHandle(string lpModuleName);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        public static extern IntPtr FindWindow(string cls, string win);
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr childAfter, string cls, string win);
+        [DllImport("user32.dll")]
+        public static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsWindow(IntPtr hWnd);
+        [DllImport("user32.dll")]
+        public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+        [DllImport("user32.dll")]
+        public static extern bool IsWindowVisible(IntPtr hWnd);
+        [DllImport("user32.dll")]
+        public static extern IntPtr WindowFromPoint(POINT pt);
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetAncestor(IntPtr hWnd, uint flags);
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        public static extern int GetClassName(IntPtr hWnd, StringBuilder sb, int max);
+        [DllImport("user32.dll")]
+        public static extern short GetAsyncKeyState(int vKey);
+        [DllImport("user32.dll")]
+        public static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll")]
+        public static extern bool SetProcessDPIAware();
+        [DllImport("user32.dll")]
+        public static extern bool DestroyIcon(IntPtr hIcon);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr VirtualAllocEx(IntPtr hProc, IntPtr addr, IntPtr size, uint type, uint protect);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool VirtualFreeEx(IntPtr hProc, IntPtr addr, IntPtr size, uint type);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool WriteProcessMemory(IntPtr hProc, IntPtr addr, byte[] buf, IntPtr size, out IntPtr written);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool ReadProcessMemory(IntPtr hProc, IntPtr addr, byte[] buf, IntPtr size, out IntPtr read);
+        [DllImport("kernel32.dll")]
+        public static extern bool CloseHandle(IntPtr h);
+        [DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+
+        public const int VK_SHIFT = 0x10;
+        public const int VK_CONTROL = 0x11;
+        public const int VK_MENU = 0x12;
+    }
+
+    // ==================== 桌面图标控制 ====================
+    internal static class DeskIcons
+    {
+        static IntPtr cachedLv = IntPtr.Zero;
+
+        /// <summary>取桌面图标列表句柄（带缓存，explorer 重启后自动失效重找）</summary>
+        public static IntPtr GetListView()
+        {
+            if (cachedLv != IntPtr.Zero && W.IsWindow(cachedLv)) return cachedLv;
+            cachedLv = ResolveListView();
+            return cachedLv;
+        }
+
+        static IntPtr ResolveListView()
+        {
+            IntPtr progman = W.FindWindow("Progman", null);
+            IntPtr defView = IntPtr.Zero;
+            if (progman != IntPtr.Zero)
+                defView = W.FindWindowEx(progman, IntPtr.Zero, "SHELLDLL_DefView", null);
+
+            if (defView == IntPtr.Zero)
+            {
+                IntPtr found = IntPtr.Zero;
+                W.EnumWindows(delegate (IntPtr h, IntPtr l)
+                {
+                    if (W.FindWindowEx(h, IntPtr.Zero, "SHELLDLL_DefView", null) != IntPtr.Zero)
+                    {
+                        found = h;
+                        return false;
+                    }
+                    return true;
+                }, IntPtr.Zero);
+                if (found != IntPtr.Zero)
+                    defView = W.FindWindowEx(found, IntPtr.Zero, "SHELLDLL_DefView", null);
+            }
+
+            if (defView == IntPtr.Zero) return IntPtr.Zero;
+            return W.FindWindowEx(defView, IntPtr.Zero, "SysListView32", null);
+        }
+
+        public static bool IsVisible()
+        {
+            IntPtr lv = GetListView();
+            if (lv == IntPtr.Zero) return true;   // 拿不到就当可见，避免误判
+            return W.IsWindowVisible(lv);
+        }
+
+        public static bool SetVisible(bool visible)
+        {
+            IntPtr lv = GetListView();
+            if (lv == IntPtr.Zero) return false;
+            W.ShowWindow(lv, visible ? W.SW_SHOW : W.SW_HIDE);
+            return true;
+        }
+
+        /// <summary>坐标是否落在某个桌面图标上（跨进程 LVM_HITTEST）</summary>
+        public static bool HitTestIcon(int x, int y)
+        {
+            IntPtr lv = GetListView();
+            if (lv == IntPtr.Zero) return false;
+
+            uint pid;
+            W.GetWindowThreadProcessId(lv, out pid);
+            if (pid == 0) return false;
+
+            IntPtr hProc = W.OpenProcess(W.PROCESS_VM_OPERATION | W.PROCESS_VM_READ | W.PROCESS_VM_WRITE | W.PROCESS_QUERY_INFORMATION, false, pid);
+            if (hProc == IntPtr.Zero) return false;
+
+            int size = Marshal.SizeOf(typeof(W.LVHITTESTINFO));
+            IntPtr remote = IntPtr.Zero;
+            try
+            {
+                remote = W.VirtualAllocEx(hProc, IntPtr.Zero, (IntPtr)size, W.MEM_COMMIT | W.MEM_RESERVE, W.PAGE_READWRITE);
+                if (remote == IntPtr.Zero) return false;
+
+                byte[] inBuf = new byte[size];
+                W.LVHITTESTINFO info = new W.LVHITTESTINFO();
+                info.pt.x = x;
+                info.pt.y = y;
+                IntPtr p = Marshal.AllocHGlobal(size);
+                try
+                {
+                    Marshal.StructureToPtr(info, p, false);
+                    Marshal.Copy(p, inBuf, 0, size);
+                }
+                finally { Marshal.FreeHGlobal(p); }
+
+                IntPtr written;
+                if (!W.WriteProcessMemory(hProc, remote, inBuf, (IntPtr)size, out written)) return false;
+
+                W.SendMessage(lv, W.LVM_HITTEST, IntPtr.Zero, remote);
+
+                byte[] outBuf = new byte[size];
+                IntPtr read;
+                if (!W.ReadProcessMemory(hProc, remote, outBuf, (IntPtr)size, out read)) return false;
+
+                IntPtr local = Marshal.AllocHGlobal(size);
+                try
+                {
+                    Marshal.Copy(outBuf, 0, local, size);
+                    W.LVHITTESTINFO result = (W.LVHITTESTINFO)Marshal.PtrToStructure(local, typeof(W.LVHITTESTINFO));
+                    return (result.flags & W.LVHT_ONITEM) != 0 && result.iItem >= 0;
+                }
+                finally { Marshal.FreeHGlobal(local); }
+            }
+            catch { return false; }
+            finally
+            {
+                if (remote != IntPtr.Zero) W.VirtualFreeEx(hProc, remote, IntPtr.Zero, W.MEM_RELEASE);
+                W.CloseHandle(hProc);
+            }
+        }
+
+        /// <summary>点在不在桌面（Progman / WorkerW / SysListView32）</summary>
+        public static bool IsDesktopPoint(int x, int y)
+        {
+            W.POINT pt = new W.POINT();
+            pt.x = x; pt.y = y;
+            IntPtr h = W.WindowFromPoint(pt);
+            if (h == IntPtr.Zero) return false;
+
+            StringBuilder sb = new StringBuilder(256);
+            W.GetClassName(h, sb, sb.Capacity);
+            string c = sb.ToString();
+            if (c == "Progman" || c == "WorkerW" || c == "SysListView32") return true;
+
+            IntPtr root = W.GetAncestor(h, 2 /*GA_ROOT*/);
+            if (root == IntPtr.Zero || root == h) return false;
+            sb.Length = 0;
+            W.GetClassName(root, sb, sb.Capacity);
+            c = sb.ToString();
+            return c == "Progman" || c == "WorkerW";
+        }
+    }
+
+    // ==================== 调试日志（仅 DESKICON_DEBUG=1 时写盘） ====================
+    internal static class Log
+    {
+        static readonly bool on = Environment.GetEnvironmentVariable("DESKICON_DEBUG") == "1";
+        static readonly string path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "debug.log");
+        static readonly object gate = new object();
+
+        public static bool On { get { return on; } }
+
+        public static void W(string s)
+        {
+            if (!on) return;
+            try
+            {
+                lock (gate)
+                    File.AppendAllText(path, DateTime.Now.ToString("HH:mm:ss.fff") + "  " + s + Environment.NewLine, Encoding.UTF8);
+            }
+            catch { }
+        }
+    }
+
+    // ==================== 托盘主逻辑 ====================
+    /// <summary>隐藏的消息窗口：只为拿一个句柄做 BeginInvoke 的锚点，从不显示</summary>
+    internal sealed class HiddenHost : Control
+    {
+        public HiddenHost()
+        {
+            SetStyle(ControlStyles.Selectable, false);
+            IntPtr h = Handle;   // 强制创建窗口句柄，供 BeginInvoke 使用
+        }
+    }
+
+    internal sealed class AppCtx : ApplicationContext
+    {
+        readonly Config cfg = new Config();
+        readonly HiddenHost host = new HiddenHost();
+        NotifyIcon tray;
+        ContextMenuStrip menu;
+        ToolStripMenuItem miState, miShow, miHide, miAutoStart, miSettings;
+        System.Windows.Forms.Timer autoHideTimer;
+        System.Windows.Forms.Timer guardTimer;
+        IntPtr hook = IntPtr.Zero;
+        W.LowLevelMouseProc hookProc;   // 必须存字段，否则被 GC 回收 → 崩溃
+        bool userWantsShown;
+        Icon iconOn, iconOff;
+
+        public AppCtx(bool startHidden)
+        {
+            cfg.Load();
+            if (!startHidden) cfg.StartHidden = false;
+
+            BuildTray();
+            InstallHook();
+
+            autoHideTimer = new System.Windows.Forms.Timer();
+            autoHideTimer.Tick += delegate { autoHideTimer.Stop(); HideIcons(false); };
+
+            guardTimer = new System.Windows.Forms.Timer();
+            guardTimer.Interval = 2000;
+            guardTimer.Tick += delegate { Guard(); };
+            guardTimer.Start();
+
+            if (cfg.StartHidden)
+            {
+                HideIcons(false);
+            }
+            RefreshTray();
+            Log.W("AppCtx ready. hook=" + hook + " startHidden=" + cfg.StartHidden + " button=" + cfg.TriggerButton
+                  + " desktopOnly=" + cfg.DesktopOnly + " blankOnly=" + cfg.BlankOnly + " autoHide=" + cfg.AutoHideSec);
+        }
+
+        // ---------------- 托盘 ----------------
+        void BuildTray()
+        {
+            iconOn = MakeIcon(true);
+            iconOff = MakeIcon(false);
+
+            menu = new ContextMenuStrip();
+            menu.ShowImageMargin = false;
+
+            miState = new ToolStripMenuItem("状态：—");
+            miState.Enabled = false;
+            menu.Items.Add(miState);
+            menu.Items.Add(new ToolStripSeparator());
+
+            miShow = new ToolStripMenuItem("显示桌面图标");
+            miShow.Click += delegate { ShowIcons(true); };
+            menu.Items.Add(miShow);
+
+            miHide = new ToolStripMenuItem("隐藏桌面图标");
+            miHide.Click += delegate { HideIcons(false); };
+            menu.Items.Add(miHide);
+
+            menu.Items.Add(new ToolStripSeparator());
+
+            miSettings = new ToolStripMenuItem("设置…");
+            miSettings.Click += delegate { OpenSettings(); };
+            menu.Items.Add(miSettings);
+
+            miAutoStart = new ToolStripMenuItem("开机自动启动");
+            miAutoStart.CheckOnClick = false;
+            miAutoStart.Click += delegate { ToggleAutoStart(); };
+            menu.Items.Add(miAutoStart);
+
+            menu.Items.Add(new ToolStripSeparator());
+
+            ToolStripMenuItem miExit = new ToolStripMenuItem("退出");
+            miExit.Click += delegate { ExitApp(); };
+            menu.Items.Add(miExit);
+
+            tray = new NotifyIcon();
+            tray.Icon = iconOff;
+            tray.Text = "桌面图标显隐";
+            tray.ContextMenuStrip = menu;
+            tray.Visible = true;
+            tray.DoubleClick += delegate
+            {
+                if (DeskIcons.IsVisible()) HideIcons(false); else ShowIcons(true);
+            };
+        }
+
+        int lastVisState = -1;
+        void RefreshTray()
+        {
+            bool vis = DeskIcons.IsVisible();
+            int s = vis ? 1 : 0;
+            if (s == lastVisState) return;   // 状态没变就不碰托盘，省开销
+            lastVisState = s;
+
+            miState.Text = vis ? "状态：图标已显示" : "状态：图标已隐藏";
+            if (tray != null)
+            {
+                tray.Icon = vis ? iconOn : iconOff;
+                tray.Text = vis ? "桌面图标显隐 — 已显示" : "桌面图标显隐 — 已隐藏（" + cfg.ButtonDisplay + " 触发）";
+            }
+            if (miAutoStart != null)
+                miAutoStart.Text = (IsAutoStart() ? "✓ " : "  ") + "开机自动启动";
+        }
+
+        void ForceRefreshTray() { lastVisState = -1; RefreshTray(); }
+
+        // ---------------- 显隐 ----------------
+        void ShowIcons(bool temporary)
+        {
+            userWantsShown = true;
+            DeskIcons.SetVisible(true);
+            RefreshTray();
+            autoHideTimer.Stop();
+            if (temporary && cfg.AutoHideSec > 0)
+            {
+                autoHideTimer.Interval = cfg.AutoHideSec * 1000;
+                autoHideTimer.Start();
+            }
+        }
+
+        void HideIcons(bool byUser)
+        {
+            userWantsShown = false;
+            autoHideTimer.Stop();
+            DeskIcons.SetVisible(false);
+            RefreshTray();
+        }
+
+        void Guard()
+        {
+            try
+            {
+                if (!cfg.KeepHidden) return;
+                if (userWantsShown) return;
+                IntPtr lv = DeskIcons.GetListView();
+                if (lv == IntPtr.Zero) return;
+                if (W.IsWindowVisible(lv))
+                {
+                    W.ShowWindow(lv, W.SW_HIDE);
+                }
+                RefreshTray();
+            }
+            catch { }
+        }
+
+        // ---------------- 钩子 ----------------
+        void InstallHook()
+        {
+            hookProc = HookCallback;
+            using (Process cur = Process.GetCurrentProcess())
+            using (ProcessModule m = cur.MainModule)
+            {
+                hook = W.SetWindowsHookEx(W.WH_MOUSE_LL, hookProc, W.GetModuleHandle(m.ModuleName), 0);
+            }
+            if (hook == IntPtr.Zero)
+            {
+                // 兜底：用无模块句柄的方式再试一次
+                hook = W.SetWindowsHookEx(W.WH_MOUSE_LL, hookProc, IntPtr.Zero, 0);
+            }
+            Log.W("InstallHook => " + hook + "  err=" + Marshal.GetLastWin32Error());
+        }
+
+        static bool IsDown(int vk) { return (W.GetAsyncKeyState(vk) & 0x8000) != 0; }
+
+        IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            try
+            {
+                if (nCode >= 0)
+                {
+                    int msg = wParam.ToInt32();
+                    string btn = null;
+                    if (msg == W.WM_LBUTTONDOWN) btn = "left";
+                    else if (msg == W.WM_RBUTTONDOWN) btn = "right";
+                    else if (msg == W.WM_MBUTTONDOWN) btn = "middle";
+
+                    if (btn != null && btn == cfg.TriggerButton)
+                    {
+                        bool ctrlOk = cfg.ModCtrl == IsDown(W.VK_CONTROL);
+                        bool altOk = cfg.ModAlt == IsDown(W.VK_MENU);
+                        bool shiftOk = cfg.ModShift == IsDown(W.VK_SHIFT);
+
+                        if (ctrlOk && altOk && shiftOk)
+                        {
+                            W.MSLLHOOKSTRUCT ms = (W.MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(W.MSLLHOOKSTRUCT));
+                            int px = ms.pt.x, py = ms.pt.y;
+                            bool onDesk = DeskIcons.IsDesktopPoint(px, py);
+                            Log.W("hit " + btn + " at " + px + "," + py + " onDesk=" + onDesk + " flags=" + ms.flags);
+
+                            if (!cfg.DesktopOnly || onDesk)
+                            {
+                                int x = px, y = py;
+                                host.BeginInvoke(new Action(delegate { OnTrigger(x, y); }));
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+            return W.CallNextHookEx(hook, nCode, wParam, lParam);
+        }
+
+        void OnTrigger(int x, int y)
+        {
+            try
+            {
+                bool vis = DeskIcons.IsVisible();
+                Log.W("OnTrigger vis=" + vis + " blankOnly=" + cfg.BlankOnly);
+                if (vis)
+                {
+                    // 正在显示：点在图标上就放过（让用户正常点图标）
+                    if (cfg.BlankOnly && DeskIcons.HitTestIcon(x, y))
+                    {
+                        Log.W("  -> hit icon, ignore");
+                        return;
+                    }
+                    HideIcons(true);
+                    Log.W("  -> HIDDEN");
+                }
+                else
+                {
+                    ShowIcons(true);
+                    Log.W("  -> VISIBLE");
+                }
+            }
+            catch (Exception ex) { Log.W("OnTrigger ERR " + ex.Message); }
+        }
+
+        // ---------------- 设置 / 自启 ----------------
+        const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        const string AppName = "DeskIconToggle";
+
+        static bool IsAutoStart()
+        {
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKey, false))
+                {
+                    if (k == null) return false;
+                    return k.GetValue(AppName) != null;
+                }
+            }
+            catch { return false; }
+        }
+
+        void ToggleAutoStart()
+        {
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKey, true))
+                {
+                    if (k == null) return;
+                    if (IsAutoStart()) k.DeleteValue(AppName, false);
+                    else k.SetValue(AppName, "\"" + Application.ExecutablePath + "\"");
+                }
+            }
+            catch { }
+            ForceRefreshTray();
+        }
+
+        void OpenSettings()
+        {
+            using (SettingsForm f = new SettingsForm(cfg))
+            {
+                if (f.ShowDialog() == DialogResult.OK)
+                {
+                    cfg.Save();
+                    if (cfg.StartHidden && !userWantsShown) DeskIcons.SetVisible(false);
+                    ForceRefreshTray();
+                }
+            }
+        }
+
+        void ExitApp()
+        {
+            try
+            {
+                if (hook != IntPtr.Zero) W.UnhookWindowsHookEx(hook);
+                hook = IntPtr.Zero;
+                if (guardTimer != null) guardTimer.Stop();
+                if (autoHideTimer != null) autoHideTimer.Stop();
+                if (tray != null) { tray.Visible = false; tray.Dispose(); }
+                // 退出时恢复图标，避免系统里留下"看不见图标"的后遗症
+                DeskIcons.SetVisible(true);
+            }
+            catch { }
+            ExitThread();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                try { if (hook != IntPtr.Zero) W.UnhookWindowsHookEx(hook); } catch { }
+                try { if (tray != null) { tray.Visible = false; tray.Dispose(); } } catch { }
+            }
+            base.Dispose(disposing);
+        }
+
+        // ---------------- 图标 ----------------
+        static Icon MakeIcon(bool visible)
+        {
+            Bitmap bmp = new Bitmap(16, 16);
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.Clear(Color.Transparent);
+                Color c = visible ? Color.FromArgb(46, 160, 67) : Color.FromArgb(120, 120, 120);
+                using (Brush b = new SolidBrush(c))
+                    g.FillEllipse(b, 1, 1, 14, 14);
+                using (Pen p = new Pen(Color.White, 1.6f))
+                {
+                    if (visible)
+                    {
+                        g.DrawLine(p, 5, 8, 7, 11);
+                        g.DrawLine(p, 7, 11, 12, 5);
+                    }
+                    else
+                    {
+                        g.DrawLine(p, 5, 8, 11, 8);
+                    }
+                }
+            }
+            IntPtr h = bmp.GetHicon();
+            try { return (Icon)Icon.FromHandle(h).Clone(); }
+            finally { W.DestroyIcon(h); }
+        }
+    }
+
+    // ==================== 设置窗口 ====================
+    internal sealed class SettingsForm : Form
+    {
+        readonly Config cfg;
+        ComboBox cbButton;
+        CheckBox chkCtrl, chkAlt, chkShift, chkDesktopOnly, chkBlankOnly, chkStartHidden, chkKeepHidden;
+        NumericUpDown numAutoHide;
+
+        public SettingsForm(Config c)
+        {
+            cfg = c;
+            Text = "桌面图标显隐 — 设置";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            ClientSize = new Size(390, 330);
+            Font = new Font("Microsoft YaHei UI", 9f);
+            BackColor = Color.FromArgb(250, 250, 250);
+
+            int y = 16;
+
+            Label l1 = new Label(); l1.Text = "触发键（点击桌面的哪个键才显示图标）"; l1.Location = new Point(16, y); l1.AutoSize = true; Controls.Add(l1); y += 26;
+
+            cbButton = new ComboBox();
+            cbButton.DropDownStyle = ComboBoxStyle.DropDownList;
+            cbButton.Location = new Point(16, y);
+            cbButton.Size = new Size(140, 24);
+            cbButton.Items.AddRange(new object[] { "左键", "中键", "右键" });
+            cbButton.SelectedIndex = cfg.TriggerButton == "left" ? 0 : (cfg.TriggerButton == "right" ? 2 : 1);
+            Controls.Add(cbButton);
+
+            chkCtrl = new CheckBox(); chkCtrl.Text = "Ctrl"; chkCtrl.Location = new Point(174, y + 2); chkCtrl.AutoSize = true; chkCtrl.Checked = cfg.ModCtrl; Controls.Add(chkCtrl);
+            chkAlt = new CheckBox(); chkAlt.Text = "Alt"; chkAlt.Location = new Point(232, y + 2); chkAlt.AutoSize = true; chkAlt.Checked = cfg.ModAlt; Controls.Add(chkAlt);
+            chkShift = new CheckBox(); chkShift.Text = "Shift"; chkShift.Location = new Point(286, y + 2); chkShift.AutoSize = true; chkShift.Checked = cfg.ModShift; Controls.Add(chkShift);
+            y += 44;
+
+            chkDesktopOnly = new CheckBox();
+            chkDesktopOnly.Text = "只在桌面上的点击生效（其他程序里点不响应）";
+            chkDesktopOnly.Location = new Point(16, y); chkDesktopOnly.AutoSize = true; chkDesktopOnly.Checked = cfg.DesktopOnly;
+            Controls.Add(chkDesktopOnly); y += 28;
+
+            chkBlankOnly = new CheckBox();
+            chkBlankOnly.Text = "图标已显示时，点在图标上不触发隐藏（可正常使用图标）";
+            chkBlankOnly.Location = new Point(16, y); chkBlankOnly.AutoSize = true; chkBlankOnly.Checked = cfg.BlankOnly;
+            Controls.Add(chkBlankOnly); y += 28;
+
+            Label l2 = new Label(); l2.Text = "显示后自动隐藏（秒，0 = 不自动，再按一次才收起）"; l2.Location = new Point(16, y); l2.AutoSize = true; Controls.Add(l2); y += 26;
+
+            numAutoHide = new NumericUpDown();
+            numAutoHide.Location = new Point(16, y);
+            numAutoHide.Size = new Size(80, 24);
+            numAutoHide.Minimum = 0; numAutoHide.Maximum = 3600;
+            numAutoHide.Value = Math.Min(3600, Math.Max(0, cfg.AutoHideSec));
+            Controls.Add(numAutoHide); y += 40;
+
+            chkStartHidden = new CheckBox();
+            chkStartHidden.Text = "启动时就把桌面图标隐藏（默认全隐藏）";
+            chkStartHidden.Location = new Point(16, y); chkStartHidden.AutoSize = true; chkStartHidden.Checked = cfg.StartHidden;
+            Controls.Add(chkStartHidden); y += 28;
+
+            chkKeepHidden = new CheckBox();
+            chkKeepHidden.Text = "被资源管理器刷新后自动重新隐藏";
+            chkKeepHidden.Location = new Point(16, y); chkKeepHidden.AutoSize = true; chkKeepHidden.Checked = cfg.KeepHidden;
+            Controls.Add(chkKeepHidden); y += 40;
+
+            Button ok = new Button();
+            ok.Text = "保存";
+            ok.Location = new Point(206, y);
+            ok.Size = new Size(80, 28);
+            ok.Click += delegate { Apply(); };
+            Controls.Add(ok);
+
+            Button cancel = new Button();
+            cancel.Text = "取消";
+            cancel.Location = new Point(294, y);
+            cancel.Size = new Size(80, 28);
+            cancel.DialogResult = DialogResult.Cancel;
+            Controls.Add(cancel);
+
+            AcceptButton = ok;
+            CancelButton = cancel;
+        }
+
+        void Apply()
+        {
+            cfg.TriggerButton = cbButton.SelectedIndex == 0 ? "left" : (cbButton.SelectedIndex == 2 ? "right" : "middle");
+            cfg.ModCtrl = chkCtrl.Checked;
+            cfg.ModAlt = chkAlt.Checked;
+            cfg.ModShift = chkShift.Checked;
+            cfg.DesktopOnly = chkDesktopOnly.Checked;
+            cfg.BlankOnly = chkBlankOnly.Checked;
+            cfg.AutoHideSec = (int)numAutoHide.Value;
+            cfg.StartHidden = chkStartHidden.Checked;
+            cfg.KeepHidden = chkKeepHidden.Checked;
+            cfg.Save();
+            DialogResult = DialogResult.OK;
+            Close();
+        }
+    }
+
+    // ==================== 入口 ====================
+    internal static class Program
+    {
+        [STAThread]
+        static int Main(string[] args)
+        {
+            try { W.SetProcessDPIAware(); } catch { }
+
+            // 命令行模式：便于做快捷方式 / 脚本调用
+            if (args.Length > 0)
+            {
+                string a = args[0].ToLowerInvariant().TrimStart('-', '/');
+                if (a == "hide") { DeskIcons.SetVisible(false); return 0; }
+                if (a == "show") { DeskIcons.SetVisible(true); return 0; }
+                if (a == "toggle") { DeskIcons.SetVisible(!DeskIcons.IsVisible()); return 0; }
+                if (a == "status") { Console.WriteLine(DeskIcons.IsVisible() ? "visible" : "hidden"); return 0; }
+            }
+
+            bool createdNew;
+            using (Mutex mutex = new Mutex(true, "DeskIconToggle_SingleInstance_7c1f", out createdNew))
+            {
+                if (!createdNew) return 0;   // 已有实例在跑，直接退出
+
+                AppDomain.CurrentDomain.UnhandledException += delegate { };
+                Application.ThreadException += delegate { };
+
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+
+                AppCtx ctx = new AppCtx(true);
+                Application.Run(ctx);
+            }
+            return 0;
+        }
+    }
+}
+

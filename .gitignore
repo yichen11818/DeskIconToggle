@@ -1,0 +1,16 @@
+# 编译产物
+*.exe
+*.pdb
+
+# 运行时生成
+config.ini
+debug.log
+crash.txt
+
+# 编辑器 / 系统
+.vs/
+.vscode/
+bin/
+obj/
+Thumbs.db
+desktop.ini
