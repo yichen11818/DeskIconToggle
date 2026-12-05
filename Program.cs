@@ -20,7 +20,9 @@ namespace DeskIconToggle
     // ------------------------------------------------------------------ 配置
     internal sealed class Config
     {
-        public string TriggerButton = "middle";  // left / middle / right
+        public bool BtnLeft;                     // 触发键可多选
+        public bool BtnMiddle = true;
+        public bool BtnRight;
         public bool ModCtrl;
         public bool ModAlt;
         public bool ModShift;
@@ -50,10 +52,18 @@ namespace DeskIconToggle
                     string v = line.Substring(i + 1).Trim();
                     switch (k)
                     {
+                        // 老格式（v1.0.1 及以前）：单选，读进来转成多选状态
                         case "triggerbutton":
                             v = v.ToLowerInvariant();
-                            if (v == "left" || v == "middle" || v == "right") TriggerButton = v;
+                            BtnLeft = BtnMiddle = BtnRight = false;
+                            if (v == "left") BtnLeft = true;
+                            else if (v == "right") BtnRight = true;
+                            else BtnMiddle = true;
                             break;
+                        // 新格式：三个键各自独立开关
+                        case "btnleft": BtnLeft = v == "1"; break;
+                        case "btnmiddle": BtnMiddle = v == "1"; break;
+                        case "btnright": BtnRight = v == "1"; break;
                         case "modctrl": ModCtrl = v == "1"; break;
                         case "modalt": ModAlt = v == "1"; break;
                         case "modshift": ModShift = v == "1"; break;
@@ -74,8 +84,10 @@ namespace DeskIconToggle
             {
                 StringBuilder sb = new StringBuilder();
                 sb.AppendLine("# DeskIconToggle 配置（也可用托盘右键菜单改）");
-                sb.AppendLine("# TriggerButton: left / middle / right");
-                sb.AppendLine("TriggerButton=" + TriggerButton);
+                sb.AppendLine("# 触发键可多选：1=启用，0=关闭");
+                sb.AppendLine("BtnLeft=" + (BtnLeft ? 1 : 0));
+                sb.AppendLine("BtnMiddle=" + (BtnMiddle ? 1 : 0));
+                sb.AppendLine("BtnRight=" + (BtnRight ? 1 : 0));
                 sb.AppendLine("ModCtrl=" + (ModCtrl ? 1 : 0));
                 sb.AppendLine("ModAlt=" + (ModAlt ? 1 : 0));
                 sb.AppendLine("ModShift=" + (ModShift ? 1 : 0));
@@ -89,17 +101,34 @@ namespace DeskIconToggle
             catch { }
         }
 
+        /// <summary>触发键文字，例如 "中键+右键"</summary>
         public string ButtonText
         {
             get
             {
-                string b = TriggerButton == "left" ? "左键" : (TriggerButton == "right" ? "右键" : "中键");
+                string b = "";
+                if (BtnLeft) b += "左键+";
+                if (BtnMiddle) b += "中键+";
+                if (BtnRight) b += "右键+";
+                if (b.Length == 0) b = "无（仅热键）";
+                else b = b.Substring(0, b.Length - 1);
+
                 string m = "";
                 if (ModCtrl) m += "Ctrl+";
                 if (ModAlt) m += "Alt+";
                 if (ModShift) m += "Shift+";
+                if (m.Length > 0) m = m.Substring(0, m.Length - 1) + " + ";
                 return m + b;
             }
+        }
+
+        /// <summary>这个鼠标键是否被设为触发键</summary>
+        public bool IsTrigger(string button)
+        {
+            if (button == "left") return BtnLeft;
+            if (button == "middle") return BtnMiddle;
+            if (button == "right") return BtnRight;
+            return false;
         }
     }
 
@@ -550,7 +579,7 @@ namespace DeskIconToggle
             InstallHook();
             InstallHotKey();
             ShowFirstRunTip();
-            Log.W("AppCtx ready. hook=" + hHook + " button=" + cfg.TriggerButton
+            Log.W("AppCtx ready. hook=" + hHook + " button=" + cfg.ButtonText
                   + " desktopOnly=" + cfg.DesktopOnly + " blankOnly=" + cfg.BlankOnly
                   + " autoHide=" + cfg.AutoHideSec + " startHidden=" + cfg.StartHidden);
         }
@@ -648,12 +677,12 @@ namespace DeskIconToggle
                 N.AppendMenu(menu, N.MF_STRING, (IntPtr)ID_HIDE, "隐藏桌面图标");
                 N.AppendMenu(menu, N.MF_SEPARATOR, (IntPtr)0, null);
 
-                // 触发键
+                // 触发键（可多选）
                 IntPtr mBtn = N.CreatePopupMenu();
-                N.AppendMenu(mBtn, Flag(cfg.TriggerButton == "left") | N.MF_STRING, (IntPtr)ID_BTN_LEFT, "左键");
-                N.AppendMenu(mBtn, Flag(cfg.TriggerButton == "middle") | N.MF_STRING, (IntPtr)ID_BTN_MID, "中键");
-                N.AppendMenu(mBtn, Flag(cfg.TriggerButton == "right") | N.MF_STRING, (IntPtr)ID_BTN_RIGHT, "右键");
-                N.AppendMenu(menu, N.MF_POPUP, mBtn, "触发键");
+                N.AppendMenu(mBtn, Flag(cfg.BtnLeft) | N.MF_STRING, (IntPtr)ID_BTN_LEFT, "左键");
+                N.AppendMenu(mBtn, Flag(cfg.BtnMiddle) | N.MF_STRING, (IntPtr)ID_BTN_MID, "中键");
+                N.AppendMenu(mBtn, Flag(cfg.BtnRight) | N.MF_STRING, (IntPtr)ID_BTN_RIGHT, "右键");
+                N.AppendMenu(menu, N.MF_POPUP, mBtn, "触发键（可多选）");
 
                 // 修饰键（可多选）
                 IntPtr mMod = N.CreatePopupMenu();
@@ -735,9 +764,9 @@ namespace DeskIconToggle
             {
                 case ID_SHOW: ShowTemporary(); break;
                 case ID_HIDE: ApplyHidden(true); break;
-                case ID_BTN_LEFT: cfg.TriggerButton = "left"; cfg.Save(); ForceRefresh(); break;
-                case ID_BTN_MID: cfg.TriggerButton = "middle"; cfg.Save(); ForceRefresh(); break;
-                case ID_BTN_RIGHT: cfg.TriggerButton = "right"; cfg.Save(); ForceRefresh(); break;
+                case ID_BTN_LEFT: cfg.BtnLeft = !cfg.BtnLeft; cfg.Save(); ForceRefresh(); break;
+                case ID_BTN_MID: cfg.BtnMiddle = !cfg.BtnMiddle; cfg.Save(); ForceRefresh(); break;
+                case ID_BTN_RIGHT: cfg.BtnRight = !cfg.BtnRight; cfg.Save(); ForceRefresh(); break;
                 case ID_MOD_CTRL: cfg.ModCtrl = !cfg.ModCtrl; cfg.Save(); ForceRefresh(); break;
                 case ID_MOD_ALT: cfg.ModAlt = !cfg.ModAlt; cfg.Save(); ForceRefresh(); break;
                 case ID_MOD_SHIFT: cfg.ModShift = !cfg.ModShift; cfg.Save(); ForceRefresh(); break;
@@ -779,14 +808,20 @@ namespace DeskIconToggle
 
         void ToggleFromPoint(int x, int y)
         {
-            if (Desk.IsVisible())
+            bool vis = Desk.IsVisible();
+            Log.W("ToggleFromPoint @" + x + "," + y + " vis=" + vis);
+            if (vis)
             {
-                if (cfg.BlankOnly && Desk.OnIcon(x, y)) return;   // 点在图标上 → 交给资源管理器
+                bool onIcon = cfg.BlankOnly && Desk.OnIcon(x, y);
+                Log.W("  blankOnly=" + cfg.BlankOnly + " onIcon=" + onIcon);
+                if (onIcon) return;   // 点在图标上 → 交给资源管理器
                 ApplyHidden(true);
+                Log.W("  -> HIDDEN");
             }
             else
             {
                 ShowTemporary();
+                Log.W("  -> VISIBLE");
             }
         }
 
@@ -818,7 +853,7 @@ namespace DeskIconToggle
                     else if (msg == N.WM_RBUTTONDOWN) btn = "right";
                     else if (msg == N.WM_MBUTTONDOWN) btn = "middle";
 
-                    if (btn != null && btn == cfg.TriggerButton)
+                    if (btn != null && cfg.IsTrigger(btn))
                     {
                         if (cfg.ModCtrl == Down(N.VK_CONTROL) &&
                             cfg.ModAlt == Down(N.VK_MENU) &&

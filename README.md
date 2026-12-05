@@ -7,7 +7,7 @@
 6 个线程、215 个句柄，长时间运行不增长。
 
 - 单文件 24 KB，无安装包、无外部依赖（只用 Windows 自带的 .NET Framework 4.x）
-- 触发键可配：左键 / 中键 / 右键，可叠加 Ctrl / Alt / Shift
+- 触发键可**多选**：左键 / 中键 / 右键任意组合，可叠加 Ctrl / Alt / Shift
 - 多显示器可用（主屏、副屏都能触发，坐标自动换算）
 - 资源管理器重启、关机注销都做了兜底，不会出现"桌面空了不知道怎么恢复"
 
@@ -67,7 +67,7 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 显示桌面图标
 隐藏桌面图标
 ─────────────────────
-触发键               ▶  左键 / 中键 ✓ / 右键
+触发键（可多选）      ▶  ✓ 左键 / ✓ 中键 / 右键
 需同时按住（可多选）   ▶  Ctrl / Alt / Shift
 选项                 ▶  ✓ 只对桌面上的点击生效
                         ✓ 点在图标上不触发隐藏
@@ -100,8 +100,11 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 和 exe 同目录，托盘菜单改动会立即写回；也可以直接编辑后重启程序。
 
 ```ini
-# TriggerButton: left / middle / right
-TriggerButton=middle
+# 触发键可多选：1=启用，0=关闭
+BtnLeft=0
+BtnMiddle=1
+BtnRight=0
+# 需要同时按住的修饰键（可多选）
 ModCtrl=0
 ModAlt=0
 ModShift=0
@@ -113,6 +116,10 @@ KeepHidden=1
 ```
 
 `1` = 开，`0` = 关。
+
+想让左键和中键都能触发，就设 `BtnLeft=1` 和 `BtnMiddle=1`。
+
+旧版（v1.0.1 及以前）的 `TriggerButton=middle` 写法仍然读得懂，会自动转成对应的多选状态。
 
 ---
 
