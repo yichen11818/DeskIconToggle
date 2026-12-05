@@ -179,6 +179,7 @@ namespace DeskIconToggle
         public const uint MF_STRING = 0x0000, MF_POPUP = 0x0010, MF_SEPARATOR = 0x0800;
         public const uint MF_CHECKED = 0x0008, MF_UNCHECKED = 0x0000, MF_GRAYED = 0x0001;
         public const uint TPM_RIGHTBUTTON = 0x0002, TPM_BOTTOMALIGN = 0x0020, TPM_LEFTALIGN = 0x0000;
+        public const uint TPM_RETURNCMD = 0x0100;   // 必须加，否则返回值是 TRUE 而不是菜单项 ID
 
         // 托盘
         public const uint NIM_ADD = 0, NIM_MODIFY = 1, NIM_DELETE = 2;
@@ -718,8 +719,9 @@ namespace DeskIconToggle
                 N.GetCursorPos(out pt);
                 BringToForeground();
 
-                int cmd = N.TrackPopupMenuEx(menu, N.TPM_RIGHTBUTTON | N.TPM_LEFTALIGN, pt.x, pt.y, hwnd, IntPtr.Zero);
+                int cmd = N.TrackPopupMenuEx(menu, N.TPM_RIGHTBUTTON | N.TPM_LEFTALIGN | N.TPM_RETURNCMD, pt.x, pt.y, hwnd, IntPtr.Zero);
                 N.PostMessage(hwnd, N.WM_NULL, IntPtr.Zero, IntPtr.Zero);
+                Log.W("menu cmd=" + cmd);
                 if (cmd > 0) OnCommand(cmd);
             }
             finally { N.DestroyMenu(menu); }
