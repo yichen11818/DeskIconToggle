@@ -549,7 +549,7 @@ namespace DeskIconToggle
         const int ID_AUTOSTART = 1050;
         const int ID_EXIT = 1100;
 
-        static readonly int[] AutoValues = new int[] { 0, 3, 5, 8, 12, 20, 30 };
+        static readonly int[] AutoValues = new int[] { 0, 3, 5, 8, 12, 20, 30, 60, 120, 300 };
 
         const uint TIMER_AUTOHIDE = 1;
         const uint TIMER_GUARD = 2;
@@ -704,8 +704,7 @@ namespace DeskIconToggle
                 IntPtr mAuto = N.CreatePopupMenu();
                 for (int i = 0; i < AutoValues.Length; i++)
                 {
-                    string label = AutoValues[i] == 0 ? "不自动（再按一次收起）" : AutoValues[i] + " 秒";
-                    N.AppendMenu(mAuto, Flag(cfg.AutoHideSec == AutoValues[i]) | N.MF_STRING, (IntPtr)(ID_AUTO_BASE + i), label);
+                    N.AppendMenu(mAuto, Flag(cfg.AutoHideSec == AutoValues[i]) | N.MF_STRING, (IntPtr)(ID_AUTO_BASE + i), AutoLabel(AutoValues[i]));
                 }
                 N.AppendMenu(menu, N.MF_POPUP, mAuto, "显示后自动隐藏");
 
@@ -727,6 +726,15 @@ namespace DeskIconToggle
         }
 
         static uint Flag(bool on) { return on ? N.MF_CHECKED : N.MF_UNCHECKED; }
+
+        /// <summary>自动隐藏时长的人类友好写法</summary>
+        static string AutoLabel(int sec)
+        {
+            if (sec == 0) return "不自动（用热键或菜单收起）";
+            if (sec < 60) return sec + " 秒";
+            if (sec % 60 == 0) return (sec / 60) + " 分钟";
+            return sec + " 秒";
+        }
 
         /// <summary>把消息窗口临时提到前台，否则 TrackPopupMenu 的菜单会立刻消失</summary>
         void BringToForeground()
@@ -1173,6 +1181,7 @@ namespace DeskIconToggle
         }
     }
 }
+
 
 
 
