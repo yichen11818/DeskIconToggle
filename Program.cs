@@ -695,7 +695,6 @@ namespace DeskIconToggle
                 // 选项
                 IntPtr mOpt = N.CreatePopupMenu();
                 N.AppendMenu(mOpt, Flag(cfg.DesktopOnly) | N.MF_STRING, (IntPtr)ID_OPT_DESKTOP, "只对桌面上的点击生效");
-                N.AppendMenu(mOpt, Flag(cfg.BlankOnly) | N.MF_STRING, (IntPtr)ID_OPT_BLANK, "点在图标上不触发隐藏");
                 N.AppendMenu(mOpt, N.MF_SEPARATOR, (IntPtr)0, null);
                 N.AppendMenu(mOpt, Flag(cfg.StartHidden) | N.MF_STRING, (IntPtr)ID_OPT_START, "启动时隐藏图标");
                 N.AppendMenu(mOpt, Flag(cfg.KeepHidden) | N.MF_STRING, (IntPtr)ID_OPT_KEEP, "被恢复后自动重新隐藏");
@@ -808,23 +807,19 @@ namespace DeskIconToggle
                 N.SetTimer(hwnd, (IntPtr)TIMER_AUTOHIDE, (uint)(cfg.AutoHideSec * 1000), IntPtr.Zero);
         }
 
-        void ToggleFromPoint(int x, int y)
+        /// <summary>鼠标点击触发：只负责"显示"，不会反向隐藏。
+        /// 隐藏交回给自动超时（AutoHideSec）、全局热键或托盘菜单。</summary>
+        void RevealFromPoint(int x, int y)
         {
             bool vis = Desk.IsVisible();
-            Log.W("ToggleFromPoint @" + x + "," + y + " vis=" + vis);
+            Log.W("Reveal @" + x + "," + y + " vis=" + vis);
             if (vis)
             {
-                bool onIcon = cfg.BlankOnly && Desk.OnIcon(x, y);
-                Log.W("  blankOnly=" + cfg.BlankOnly + " onIcon=" + onIcon);
-                if (onIcon) return;   // 点在图标上 → 交给资源管理器
-                ApplyHidden(true);
-                Log.W("  -> HIDDEN");
+                Log.W("  已显示，忽略这次点击");
+                return;
             }
-            else
-            {
-                ShowTemporary();
-                Log.W("  -> VISIBLE");
-            }
+            ShowTemporary();
+            Log.W("  -> VISIBLE");
         }
 
         // ---------------- 钩子 ----------------
@@ -901,7 +896,7 @@ namespace DeskIconToggle
                 if (msg == N.WM_APP + 2)          // 钩子命中
                 {
                     Log.W("WM_APP+2 toggle @" + w.ToInt64() + "," + l.ToInt64());
-                    ToggleFromPoint((int)w.ToInt64(), (int)l.ToInt64());
+                    RevealFromPoint((int)w.ToInt64(), (int)l.ToInt64());
                     return IntPtr.Zero;
                 }
                 if (msg == N.WM_APP + 3)          // 外部 exit 命令
@@ -1178,6 +1173,7 @@ namespace DeskIconToggle
         }
     }
 }
+
 
 
 
