@@ -103,6 +103,28 @@ namespace DeskIconToggle
         }
     }
 
+    // ------------------------------------------------------------------ 日志
+    /// <summary>设置环境变量 DESKICON_DEBUG=1 才会写日志，平时零开销</summary>
+    internal static class Log
+    {
+        static readonly bool on = Environment.GetEnvironmentVariable("DESKICON_DEBUG") == "1";
+        static readonly string path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "debug.log");
+        static readonly object gate = new object();
+
+        public static bool On { get { return on; } }
+
+        public static void W(string s)
+        {
+            if (!on) return;
+            try
+            {
+                lock (gate)
+                    File.AppendAllText(path, DateTime.Now.ToString("HH:mm:ss.fff") + "  " + s + Environment.NewLine, Encoding.UTF8);
+            }
+            catch { }
+        }
+    }
+
     // ------------------------------------------------------------------ Win32
     internal static class N
     {
@@ -244,6 +266,12 @@ namespace DeskIconToggle
         public static extern void keybd_event(byte vk, byte scan, uint flags, IntPtr extra);
         [DllImport("user32.dll")]
         public static extern bool SwitchToThisWindow(IntPtr hWnd, bool altTab);
+        [DllImport("user32.dll")]
+        public static extern bool RegisterHotKey(IntPtr hWnd, int id, uint modifiers, uint vk);
+        [DllImport("user32.dll")]
+        public static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+        public const uint MOD_ALT = 0x0001, MOD_CONTROL = 0x0002, MOD_SHIFT = 0x0004, MOD_NOREPEAT = 0x4000;
+        public const int WM_HOTKEY = 0x0312;
         [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
         public static extern uint RegisterWindowMessage(string name);
         [DllImport("user32.dll")]
@@ -520,6 +548,22 @@ namespace DeskIconToggle
             Refresh();
 
             InstallHook();
+            InstallHotKey();
+            ShowFirstRunTip();
+            Log.W("AppCtx ready. hook=" + hHook + " button=" + cfg.TriggerButton
+                  + " desktopOnly=" + cfg.DesktopOnly + " blankOnly=" + cfg.BlankOnly
+                  + " autoHide=" + cfg.AutoHideSec + " startHidden=" + cfg.StartHidden);
+        }
+
+        const int ID_HOTKEY_TOGGLE = 1;
+        const uint HOTKEY_VK_D = 0x44;
+
+        void InstallHotKey()
+        {
+            // Ctrl+Alt+D 全局切换：托盘图标被系统折叠时也能用
+            bool ok = N.RegisterHotKey(hwnd, ID_HOTKEY_TOGGLE,
+                N.MOD_CONTROL | N.MOD_ALT | N.MOD_NOREPEAT, HOTKEY_VK_D);
+            Log.W("RegisterHotKey Ctrl+Alt+D => " + ok + " err=" + Marshal.GetLastWin32Error());
         }
 
         // ---------------- 托盘 ----------------
@@ -531,6 +575,27 @@ namespace DeskIconToggle
             d.hIcon = iconOff;
             d.szTip = "桌面图标显隐";
             N.Shell_NotifyIcon(N.NIM_ADD, ref d);
+        }
+
+        /// <summary>首次运行弹一次气泡，告诉用户触发方式和退出位置</summary>
+        void ShowFirstRunTip()
+        {
+            try
+            {
+                string flag = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, ".tip_shown");
+                if (File.Exists(flag)) return;
+
+                N.NOTIFYICONDATA d = NewNid();
+                d.uFlags = N.NIF_INFO;
+                d.szInfoTitle = "桌面图标显隐已在运行";
+                d.szInfo = "中键点桌面空白 → 显示图标。" +
+                           "本图标可能在任务栏 ^ 折叠区里，右键它可设置或退出。" +
+                           "也可以用全局热键 Ctrl+Alt+D 直接切换。";
+                d.dwInfoFlags = N.NIIF_INFO;
+                N.Shell_NotifyIcon(N.NIM_MODIFY, ref d);
+                File.WriteAllText(flag, "1");
+            }
+            catch { }
         }
 
         N.NOTIFYICONDATA NewNid()
@@ -729,9 +794,14 @@ namespace DeskIconToggle
         void InstallHook()
         {
             hookProc = HookProc;
+            // 低级鼠标钩子的回调在本进程内执行，hMod 传当前 exe 模块句柄即可
             hHook = N.SetWindowsHookEx(N.WH_MOUSE_LL, hookProc, N.GetModuleHandle(null), 0);
             if (hHook == IntPtr.Zero)
+            {
+                Log.W("SetWindowsHookEx(exe) 失败 err=" + Marshal.GetLastWin32Error() + "，改用 NULL 模块句柄重试");
                 hHook = N.SetWindowsHookEx(N.WH_MOUSE_LL, hookProc, IntPtr.Zero, 0);
+            }
+            Log.W("InstallHook => " + hHook + " err=" + Marshal.GetLastWin32Error());
         }
 
         static bool Down(int vk) { return (N.GetAsyncKeyState(vk) & 0x8000) != 0; }
@@ -756,7 +826,9 @@ namespace DeskIconToggle
                         {
                             N.MSLLHOOKSTRUCT ms = (N.MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(N.MSLLHOOKSTRUCT));
                             int x = ms.pt.x, y = ms.pt.y;
-                            if (!cfg.DesktopOnly || Desk.IsDesktopPoint(x, y))
+                            bool onDesk = Desk.IsDesktopPoint(x, y);
+                            Log.W("hit " + btn + " @" + x + "," + y + " onDesk=" + onDesk);
+                            if (!cfg.DesktopOnly || onDesk)
                             {
                                 // 投递到 UI 线程处理，保证钩子回调尽快返回（系统对 LL 钩子有超时惩罚）
                                 N.PostMessage(hwnd, N.WM_APP + 2, (IntPtr)x, (IntPtr)y);
@@ -791,7 +863,20 @@ namespace DeskIconToggle
                 }
                 if (msg == N.WM_APP + 2)          // 钩子命中
                 {
+                    Log.W("WM_APP+2 toggle @" + w.ToInt64() + "," + l.ToInt64());
                     ToggleFromPoint((int)w.ToInt64(), (int)l.ToInt64());
+                    return IntPtr.Zero;
+                }
+                if (msg == N.WM_APP + 3)          // 外部 exit 命令
+                {
+                    Log.W("收到 exit 请求，退出");
+                    ExitApp();
+                    return IntPtr.Zero;
+                }
+                if (msg == (uint)N.WM_HOTKEY)     // 全局热键切换
+                {
+                    Log.W("热键触发");
+                    if (Desk.IsVisible()) ApplyHidden(true); else ShowTemporary();
                     return IntPtr.Zero;
                 }
                 if (msg == 0x0113)                // WM_TIMER
@@ -882,6 +967,7 @@ namespace DeskIconToggle
         {
             try { if (hHook != IntPtr.Zero) N.UnhookWindowsHookEx(hHook); } catch { }
             hHook = IntPtr.Zero;
+            try { N.UnregisterHotKey(hwnd, ID_HOTKEY_TOGGLE); } catch { }
             try { N.KillTimer(hwnd, (IntPtr)TIMER_AUTOHIDE); N.KillTimer(hwnd, (IntPtr)TIMER_GUARD); } catch { }
             try { RemoveTray(); } catch { }
             try { if (iconOn != IntPtr.Zero) N.DestroyIcon(iconOn); } catch { }
@@ -957,6 +1043,20 @@ namespace DeskIconToggle
         static N.WndProcDelegate keepWndProc;
         static System.Threading.Mutex keepMutex;
 
+        /// <summary>找到已运行实例的消息窗口（按窗口类名，比 FindWindow 可靠）</summary>
+        static IntPtr FindAppWindow()
+        {
+            IntPtr found = IntPtr.Zero;
+            N.EnumWindows(delegate (IntPtr h, IntPtr l)
+            {
+                StringBuilder sb = new StringBuilder(256);
+                N.GetClassName(h, sb, sb.Capacity);
+                if (sb.ToString() == CLS) { found = h; return false; }
+                return true;
+            }, IntPtr.Zero);
+            return found;
+        }
+
         [STAThread]
         static int Main(string[] args)
         {
@@ -970,6 +1070,19 @@ namespace DeskIconToggle
                 if (a == "show") { Desk.SetVisible(true); return 0; }
                 if (a == "toggle") { Desk.SetVisible(!Desk.IsVisible()); return 0; }
                 if (a == "status") return Desk.IsVisible() ? 1 : 0;
+                if (a == "exit" || a == "quit" || a == "stop")
+                {
+                    // 通知正在运行的实例退出（不依赖托盘图标，托盘被系统折叠时也能退）
+                    IntPtr h = FindAppWindow();
+                    if (h == IntPtr.Zero) return 0;
+                    N.PostMessage(h, (uint)(N.WM_APP + 3), IntPtr.Zero, IntPtr.Zero);
+                    for (int i = 0; i < 40; i++)
+                    {
+                        System.Threading.Thread.Sleep(100);
+                        if (FindAppWindow() == IntPtr.Zero) return 0;
+                    }
+                    return 1;   // 超时未退出
+                }
             }
 
             // 单实例
